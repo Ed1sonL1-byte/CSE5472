@@ -7,7 +7,6 @@ from hashlib import sha256
 from itertools import product
 import json
 import re
-from pathlib import Path
 
 from eth_hash.auto import keccak
 
@@ -91,6 +90,8 @@ def prefix_identity(fixture_id: str, prefix: dict) -> str:
         keys = ("from", "to", "calldata", "value", "actual_block", "actual_timestamp",
                 "status", "observe", "property_holds", "invariant_holds",
                 "state_root_before_observer", "state_root_after_observer")
+        if fixture_id.startswith("reentry_"):
+            keys += ("reentry_max_depth", "reentry_callback_count")
         if any(key not in step for key in keys):
             raise ValueError("prefix lacks full context or state-root evidence")
         steps.append({key: step[key] for key in keys})

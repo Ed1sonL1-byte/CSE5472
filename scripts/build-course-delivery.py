@@ -51,7 +51,7 @@ def render_pdf(source: Path, output: Path, *, update: bool = False) -> None:
     from reportlab.lib.pagesizes import letter
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.pdfgen.canvas import Canvas
-    from reportlab.platypus import (Flowable, KeepTogether, PageBreak, Paragraph,
+    from reportlab.platypus import (Flowable, PageBreak, Paragraph,
                                     SimpleDocTemplate, Spacer, Table, TableStyle)
 
     navy = colors.HexColor("#17364D")

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/crytic/medusa/fuzzing/coverage"
 )
@@ -32,6 +33,66 @@ func coverageMarkerSnapshot(maps *coverage.CoverageMaps, code []byte, markers []
 		return nil, nil, fmt.Errorf("enumerated %d native markers but native map reports %d", len(identities), maps.BranchesHit())
 	}
 	return identities, hits, nil
+}
+
+// A reentrant transaction executes both the ledger and callback bytecode.
+// Enumerate both native maps and fail if either map contributes unaccounted markers.
+func coverageSnapshotMulti(maps *coverage.CoverageMaps, codes [][]byte) ([]string, map[string]uint64, string, error) {
+	identities := []string{}
+	hits := map[string]uint64{}
+	for _, code := range codes {
+		contract, err := maps.GetContractCoverageMap(code, false)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		if contract == nil {
+			continue
+		}
+		digest := sha256Hex(code)
+		for _, marker := range coverageMarkers(code) {
+			count := contract.HitCount(marker)
+			if count == 0 {
+				continue
+			}
+			identity := fmt.Sprintf("%s:0x%016x", digest, marker)
+			if _, exists := hits[identity]; exists {
+				return nil, nil, "", fmt.Errorf("duplicate native coverage identity")
+			}
+			identities = append(identities, identity)
+			hits[identity] = count
+		}
+	}
+	sort.Strings(identities)
+	if uint64(len(identities)) != maps.BranchesHit() {
+		return nil, nil, "", fmt.Errorf("enumerated %d native markers across contracts but native map reports %d", len(identities), maps.BranchesHit())
+	}
+	var encoded strings.Builder
+	for _, identity := range identities {
+		fmt.Fprintf(&encoded, "%s:%d\n", identity, hits[identity])
+	}
+	return identities, hits, sha256Hex([]byte(encoded.String())), nil
+}
+
+func fixtureCoverageSnapshot(maps *coverage.CoverageMaps, fx *fixture, markers []uint64) ([]string, map[string]uint64, string, error) {
+	if fx.ERC20Contract != "" {
+		codes := [][]byte{fx.Runtime, fx.ERC20Runtime}
+		if fx.HelperContract != "" {
+			codes = append(codes, fx.HelperRuntime)
+		}
+		return coverageSnapshotMulti(maps, codes)
+	}
+	if fx.HelperContract != "" {
+		return coverageSnapshotMulti(maps, [][]byte{fx.Runtime, fx.HelperRuntime})
+	}
+	if len(fx.CallbackRuntime) > 0 {
+		return coverageSnapshotMulti(maps, [][]byte{fx.Runtime, fx.CallbackRuntime})
+	}
+	identities, hits, err := coverageMarkerSnapshot(maps, fx.Runtime, markers)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	digest, err := coverageDigest(maps, fx.Runtime, markers)
+	return identities, hits, digest, err
 }
 
 // Enumerate possible v1.5.1 markers through bytecode PCs, then query the public

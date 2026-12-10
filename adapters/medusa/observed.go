@@ -16,7 +16,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/crytic/medusa-geth/common"
 	"github.com/crytic/medusa-geth/core/tracing"
+	"github.com/crytic/medusa-geth/crypto"
 	"github.com/crytic/medusa-geth/eth/tracers"
 	"github.com/crytic/medusa/chain"
 	chainTypes "github.com/crytic/medusa/chain/types"
@@ -26,16 +28,17 @@ import (
 	"github.com/crytic/medusa/fuzzing/calls"
 	"github.com/crytic/medusa/fuzzing/config"
 	"github.com/crytic/medusa/fuzzing/coverage"
+	"github.com/crytic/medusa/fuzzing/executiontracer"
 	"github.com/crytic/medusa/fuzzing/valuegeneration"
 	"github.com/rs/zerolog"
 )
 
 type runOptions struct {
-	Output, CorpusDir, LineageOutput, EventOutput, CompletionOutput string
-	Seed                                                            int64
-	Tests, MaxSteps                                                 int
-	Timeout, FlushDelay                                             time.Duration
-	Observe, Campaign, RecordLineage, Compact, External             bool
+	Output, CorpusDir, LineageOutput, EventOutput, CompletionOutput        string
+	Seed                                                                   int64
+	Tests, MaxSteps                                                        int
+	Timeout, FlushDelay                                                    time.Duration
+	Observe, Campaign, RecordLineage, Compact, External, ExternalMutations bool
 }
 
 type stepRecord struct {
@@ -57,6 +60,12 @@ type stepRecord struct {
 	Goal                       *bool             `json:"goal"`
 	InvariantHolds             *bool             `json:"invariant_holds"`
 	PropertyHolds              *bool             `json:"property_holds,omitempty"`
+	ReentryMaxDepth            string            `json:"reentry_max_depth,omitempty"`
+	ReentryCallbackCount       string            `json:"reentry_callback_count,omitempty"`
+	SenderPayoutWei            string            `json:"sender_payout_wei,omitempty"`
+	Ledger                     map[string]string `json:"generic_ledger,omitempty"`
+	ExternalCountBefore        string            `json:"external_count_before,omitempty"`
+	ExternalArray              *[]string         `json:"external_array,omitempty"`
 	StateDigest                string            `json:"state_digest_sha256,omitempty"`
 	StateRootBeforeObserver    string            `json:"state_root_before_observer"`
 	StateRootAfterObserver     string            `json:"state_root_after_observer"`
@@ -281,12 +290,74 @@ func runObserved(fx *fixture, opts runOptions) error {
 	projectConfig.Fuzzing.CorpusDirectory = opts.CorpusDir
 	projectConfig.Fuzzing.CoverageFormats = []string{}
 	projectConfig.Fuzzing.TargetContracts = []string{fx.Contract}
+	if fx.HelperContract != "" {
+		projectConfig.Fuzzing.TargetContracts = append(projectConfig.Fuzzing.TargetContracts, fx.HelperContract)
+	}
 	projectConfig.Fuzzing.SenderAddresses = []string{actor.Hex()}
+	if walletTwoSenderScenario(fx) {
+		projectConfig.Fuzzing.SenderAddresses = []string{actor.Hex(), common.HexToAddress("0x50000").Hex()}
+	}
 	projectConfig.Fuzzing.DeployerAddress = deployer.Hex()
+	if len(fx.ConstructorArgs) > 0 {
+		projectConfig.Fuzzing.ConstructorArgs = map[string]map[string]any{fx.Contract: fx.ConstructorArgs}
+	}
+	if fx.HelperContract != "" {
+		if projectConfig.Fuzzing.ConstructorArgs == nil {
+			projectConfig.Fuzzing.ConstructorArgs = map[string]map[string]any{}
+		}
+		constructorKey := "_dao"
+		if fx.ID == "sb_auction_refund_dos" {
+			constructorKey = "_auction"
+		}
+		projectConfig.Fuzzing.ConstructorArgs[fx.HelperContract] = map[string]any{constructorKey: "DeployedContract:" + fx.Contract}
+	}
+	// A built-in target receives its pinned balance as deployment value. A
+	// file-loaded target may have a non-payable constructor, so its declared
+	// third-party funds reach it through a forced send on the base chain.
+	if fx.ConstructorWei != nil && fx.ConstructorWei.Sign() > 0 && fx.Spec == nil {
+		projectConfig.Fuzzing.TargetContractsBalances = []*config.ContractBalance{{Int: *new(big.Int).Set(fx.ConstructorWei)}}
+	}
 	projectConfig.Fuzzing.MaxBlockNumberDelay = 0
 	projectConfig.Fuzzing.MaxBlockTimestampDelay = 0
+	if fx.Spec != nil {
+		projectConfig.Fuzzing.MaxBlockTimestampDelay = fx.Spec.MaxTimestampDelay
+	}
 	projectConfig.Fuzzing.TestChainConfig.SkipAccountChecks = false
 	projectConfig.Fuzzing.Testing.TestViewMethods = false
+	if fx.External {
+		for signature := range fx.Allowed {
+			if fx.Spec != nil && len(fx.Spec.WarmupPrefixOnly) > 0 && len(imports) == 0 && opts.MaxSteps == 1 && !containsString(fx.Spec.WarmupPrefixOnly, signature) {
+				continue
+			}
+			if fx.ID == "sb_simple_dao_reentry" && signature != "donate(address)" {
+				continue
+			}
+			if fx.ID == "bec_batchoverflow" && len(imports) == 0 && opts.MaxSteps == 1 && signature != "approve(address,uint256)" {
+				continue
+			}
+			if fx.ID == "sb_wallet02_refund_nosub" && len(imports) == 0 && opts.MaxSteps == 2 && signature != "deposit()" {
+				continue
+			}
+			if (fx.ID == "sb_timelock_overflow" || fx.ID == "sb_timelock_funded_overflow") && len(imports) == 0 && opts.MaxSteps == 1 && signature != "deposit()" {
+				continue
+			}
+			projectConfig.Fuzzing.Testing.TargetFunctionSignatures = append(
+				projectConfig.Fuzzing.Testing.TargetFunctionSignatures, fx.Contract+"."+signature)
+		}
+		if fx.ID == "sb_auction_refund_dos" {
+			projectConfig.Fuzzing.Testing.TargetFunctionSignatures = append(projectConfig.Fuzzing.Testing.TargetFunctionSignatures, fx.HelperContract+".placeBid()")
+		} else if fx.HelperContract != "" && (len(imports) > 0 || opts.MaxSteps > 1) {
+			helperCalls := []string{fx.HelperContract + ".deposit()", fx.HelperContract + ".attack(uint256)"}
+			if fx.Spec != nil && fx.Spec.Helper != nil {
+				helperCalls = []string{fx.HelperContract + ".configure()", fx.HelperContract + ".deposit()"}
+				if len(imports) > 0 {
+					helperCalls = append(helperCalls, fx.HelperContract+".attack(uint256)")
+				}
+			}
+			projectConfig.Fuzzing.Testing.TargetFunctionSignatures = append(projectConfig.Fuzzing.Testing.TargetFunctionSignatures, helperCalls...)
+		}
+		sort.Strings(projectConfig.Fuzzing.Testing.TargetFunctionSignatures)
+	}
 	projectConfig.Fuzzing.Testing.TestAllContracts = false
 	projectConfig.Fuzzing.Testing.StopOnNoTests = false
 	projectConfig.Fuzzing.Testing.AssertionTesting.Enabled = false
@@ -312,7 +383,28 @@ func runObserved(fx *fixture, opts runOptions) error {
 	if err != nil {
 		return err
 	}
-	if opts.External && len(f.ContractDefinitions()) != 1 {
+	needsForcedFunds := fx.Spec != nil && fx.ConstructorWei != nil && fx.ConstructorWei.Sign() > 0
+	if needsForcedFunds || fx.ERC20Contract != "" {
+		setup := f.Hooks.ChainSetupFunc
+		f.Hooks.ChainSetupFunc = func(fuzzer *fuzzing.Fuzzer, testChain *chain.TestChain) (*executiontracer.ExecutionTrace, error) {
+			trace, err := setup(fuzzer, testChain)
+			if err != nil {
+				return trace, err
+			}
+			if fx.ERC20Contract != "" {
+				if err := setupExternalERC20(fx, testChain); err != nil {
+					return nil, err
+				}
+			}
+			if needsForcedFunds {
+				if err := forceSendFunds(fx, testChain); err != nil {
+					return nil, err
+				}
+			}
+			return trace, nil
+		}
+	}
+	if opts.External && len(f.ContractDefinitions()) != 1+map[bool]int{false: 0, true: 1}[fx.HelperContract != ""]+map[bool]int{false: 0, true: 1}[fx.ERC20Contract != ""]+map[bool]int{false: 0, true: 1}[len(fx.ForceSendInit) > 0] {
 		return fmt.Errorf("external prebuilt compilation registered %d contracts", len(f.ContractDefinitions()))
 	}
 	report := &runReport{SchemaVersion: 1, AdapterVersion: adapterVersion, MedusaVersion: medusaVersion, GoVersion: runtime.Version(), Fixture: fx.ID, Seed: opts.Seed, RNGStrategy: "single_worker_seeded_native_random_values_new_sequences_only_sorted_methods", ObserverEnabled: opts.Observe, WorkerCount: 1, MaxSteps: opts.MaxSteps, ImportedSequences: len(imports), CorpusDirectory: opts.CorpusDir, ConfigPath: configPath, Mode: "native_warmup", Status: "running", Sequences: []*sequenceRecord{}, Lineage: []lineageRecord{}}
@@ -321,6 +413,24 @@ func runObserved(fx *fixture, opts runOptions) error {
 	}
 	if opts.External {
 		report.Mode = "external_fuzzer"
+		if opts.ExternalMutations {
+			report.RNGStrategy = "single_worker_seeded_native_values_with_clock_seeded_corpus_choosers"
+			report.GeneratorConfig = map[string]any{"new_sequence_probability": 0.5,
+				"corpus_mutation_enabled": true, "residual_randomness": "Medusa corpus choosers"}
+			report.LineageEnabled = opts.RecordLineage
+			if opts.RecordLineage {
+				if opts.LineageOutput == "" {
+					opts.LineageOutput = strings.TrimSuffix(opts.Output, filepath.Ext(opts.Output)) + ".lineage.jsonl"
+				}
+				report.LineagePath = opts.LineageOutput
+			}
+			if opts.Compact {
+				report.SchemaVersion = 3
+				report.SequenceSafetyLimit = opts.Tests
+				report.CompletionPath = opts.CompletionOutput
+				report.LineagePath = opts.EventOutput
+			}
+		}
 		if len(imports) > 0 && opts.Tests == len(imports) {
 			report.Mode = "external_native_replay"
 		} else if len(imports) > 0 {
@@ -346,10 +456,39 @@ func runObserved(fx *fixture, opts runOptions) error {
 			report.LineagePath = opts.EventOutput
 		}
 	}
-	report.Deployment = map[string]any{"actor": actor.Hex(), "deployer": deployer.Hex(), "target": targetAddress.Hex(), "contract": fx.Contract, "constructor_arguments": []any{}}
+	report.Deployment = map[string]any{"actor": actor.Hex(), "deployer": deployer.Hex(), "target": targetAddress.Hex(), "contract": fx.Contract, "constructor_arguments": fx.ConstructorArgs, "constructor_value_wei": "0"}
+	if fx.ConstructorWei != nil {
+		report.Deployment["constructor_value_wei"] = fx.ConstructorWei.String()
+	}
+	if fx.Spec != nil {
+		report.Deployment["target_balance_wei"] = fx.ConstructorWei.String()
+		report.Deployment["spec_observer"] = fx.Spec.Observer.Kind
+		report.Deployment["spec_source_key"] = fx.Spec.SourceKey
+	}
+	if fx.ERC20Contract != "" {
+		report.Deployment["erc20"] = fx.ERC20Address.Hex()
+		report.Deployment["erc20_contract"] = fx.ERC20Contract
+		report.Deployment["erc20_total_supply"] = fx.ERC20TotalSupply.String()
+		report.Deployment["erc20_approved_target"] = targetAddress.Hex()
+		report.Deployment["erc20_runtime_sha256"] = sha256Hex(fx.ERC20Runtime)
+	}
 	var found bool
 	for _, def := range f.ContractDefinitions() {
 		sort.Slice(def.AssertionTestMethods, func(i, j int) bool { return def.AssertionTestMethods[i].Sig < def.AssertionTestMethods[j].Sig })
+		if fx.ERC20Contract != "" && def.Name() == fx.ERC20Contract {
+			compiled := def.CompiledContract()
+			if !bytes.Equal(compiled.InitBytecode, fx.ERC20Init) || !bytes.Equal(compiled.RuntimeBytecode, fx.ERC20Runtime) || !reflect.DeepEqual(compiled.Abi, fx.ERC20ABI) {
+				return fmt.Errorf("actual generic ERC20 bytecode or ABI differs from pinned compilation")
+			}
+			continue
+		}
+		if fx.HelperContract != "" && def.Name() == fx.HelperContract {
+			compiled := def.CompiledContract()
+			if !bytes.Equal(compiled.InitBytecode, fx.HelperInit) || !bytes.Equal(compiled.RuntimeBytecode, fx.HelperRuntime) || !reflect.DeepEqual(compiled.Abi, fx.HelperABI) {
+				return fmt.Errorf("actual SimpleDAO helper bytecode or ABI differs from pinned compilation")
+			}
+			continue
+		}
 		if def.Name() != fx.Contract {
 			continue
 		}
@@ -394,13 +533,40 @@ func runObserved(fx *fixture, opts runOptions) error {
 		}
 		build := map[string]any{"hash_algorithm": "sha256", "source_path": fx.SourcePath, "source_sha256": sourceSHA, "artifact_path": fx.ArtifactPath, "artifact_sha256": artifactSHA, "foundry_config_sha256": foundrySHA, "abi_sha256": sha256Hex(compact.Bytes()), "init_bytecode_sha256": sha256Hex(compiled.InitBytecode), "runtime_bytecode_sha256": sha256Hex(compiled.RuntimeBytecode), "medusa_build_matches_forge": !opts.External, "compiler": "forge-crytic"}
 		if opts.External {
-			build["compiler"] = "solc 0.4.26+commit.4563c3fc standard-json"
+			if fx.Spec != nil {
+				build["compiler"] = fx.Build.Compiler
+				build["solc_binary_sha256"] = fx.Build.SolcBinary
+				build["source_key"] = fx.Build.SourceKey
+				build["arch_x86_64_wrapped"] = fx.Build.ArchWrapped
+				build["force_send_init_sha256"] = fx.Build.ForceSendInitSHA256
+				build["target_funding"] = "none"
+				if len(fx.ForceSendInit) > 0 {
+					build["target_funding"] = "forced_send"
+				}
+			} else {
+				build["compiler"] = externalTargets[fx.ID].compilerLabel() + " standard-json"
+			}
 			build["optimizer"] = false
-			build["evm_version"] = "byzantium"
+			build["evm_version"] = externalEVMVersion(fx)
 			build["medusa_build_matches_pinned_bytecode"] = true
 			build["transaction_gas_limit"] = projectConfig.Fuzzing.TransactionGasLimit
 		} else {
 			build["crytic_export_directory"] = compileConfig.ExportDirectory
+		}
+		if fx.ERC20Contract != "" {
+			tokenSourceSHA, err := fileSHA(fx.ERC20SourcePath)
+			if err != nil {
+				return err
+			}
+			var tokenABI bytes.Buffer
+			if err := json.Compact(&tokenABI, fx.ERC20ABIJSON); err != nil {
+				return err
+			}
+			build["erc20_source_path"] = fx.ERC20SourcePath
+			build["erc20_source_sha256"] = tokenSourceSHA
+			build["erc20_abi_sha256"] = sha256Hex(tokenABI.Bytes())
+			build["erc20_init_bytecode_sha256"] = sha256Hex(fx.ERC20Init)
+			build["erc20_runtime_bytecode_sha256"] = sha256Hex(fx.ERC20Runtime)
 		}
 		report.Build = build
 	}
@@ -436,6 +602,9 @@ func runObserved(fx *fixture, opts runOptions) error {
 		// Medusa's corpus choosers own independent clock-seeded RNGs. Stage 1
 		// never invokes them; this is an integration mode, not a stock baseline.
 		cfg.NewSequenceProbability = 1
+		if opts.External && opts.ExternalMutations {
+			cfg.NewSequenceProbability = 0.5
+		}
 		nativeRandom := valuegeneration.NewRandomValueGenerator(&valuegeneration.RandomValueGeneratorConfig{}, rng)
 		cfg.ValueGenerator, cfg.ValueMutator = nativeRandom, nativeRandom
 		return cfg, nil
@@ -472,11 +641,63 @@ func runObserved(fx *fixture, opts runOptions) error {
 			if !bytes.Equal(setup.Chain.State().GetCode(targetAddress), fx.Runtime) {
 				return fmt.Errorf("actual deployed runtime differs from artifact")
 			}
+			if fx.HelperContract != "" {
+				helperAddress := crypto.CreateAddress(deployer, 1)
+				if def := setup.Worker.DeployedContract(helperAddress); def == nil || def.Name() != fx.HelperContract || !bytes.Equal(setup.Chain.State().GetCode(helperAddress), fx.HelperRuntime) {
+					return fmt.Errorf("actual SimpleDAO helper deployment differs from pinned runtime")
+				}
+				report.Deployment["helper"] = helperAddress.Hex()
+			}
+			if fx.ERC20Contract != "" {
+				if !bytes.Equal(setup.Chain.State().GetCode(fx.ERC20Address), fx.ERC20Runtime) {
+					return fmt.Errorf("actual generic ERC20 deployment differs from pinned runtime")
+				}
+				total, err := readERC20Number(fx, setup.Chain, "totalSupply")
+				if err != nil || total.Cmp(fx.ERC20TotalSupply) != 0 {
+					return fmt.Errorf("actual generic ERC20 total supply differs from frozen setup: %v", err)
+				}
+				deployerBalance, err := readERC20Number(fx, setup.Chain, "balanceOf", deployer)
+				if err != nil || deployerBalance.Cmp(fx.ERC20TotalSupply) != 0 {
+					return fmt.Errorf("actual generic ERC20 deployer balance differs from frozen setup: %v", err)
+				}
+				for _, account := range []common.Address{actor, other, targetAddress} {
+					balance, readErr := readERC20Number(fx, setup.Chain, "balanceOf", account)
+					if readErr != nil || balance.Sign() != 0 {
+						return fmt.Errorf("actual generic ERC20 non-deployer balance is not zero: %v", readErr)
+					}
+				}
+				allowance, err := readERC20Number(fx, setup.Chain, "allowance", deployer, targetAddress)
+				if err != nil || allowance.Cmp(fx.ERC20TotalSupply) != 0 {
+					return fmt.Errorf("actual generic ERC20 allowance differs from frozen setup: %v", err)
+				}
+			}
+			if fx.ConstructorWei != nil && setup.Chain.State().GetBalance(targetAddress).ToBig().Cmp(fx.ConstructorWei) != 0 {
+				return fmt.Errorf("actual deployment balance differs from pinned constructor value")
+			}
+			if len(fx.CallbackRuntime) > 0 && fx.HelperContract == "" {
+				value, _, err := readView(setup.Chain, fx, "callback")
+				if err != nil || len(value) != 1 {
+					return fmt.Errorf("callback address read failed: %v", err)
+				}
+				callbackAddress, ok := value[0].(common.Address)
+				if !ok || !bytes.Equal(setup.Chain.State().GetCode(callbackAddress), fx.CallbackRuntime) {
+					return fmt.Errorf("actual callback runtime differs from artifact")
+				}
+				report.Deployment["callback"] = callbackAddress.Hex()
+			}
 			// Native corpus processing removes per-transaction coverage before
 			// the test hook. Copy only its counts at the earlier capture event.
+			hooks, meter := &tracing.Hooks{}, (*senderPayoutMeter)(nil)
+			if fx.Spec != nil && fx.Spec.Observer.Kind == "payout_not_above_deposit" {
+				meter = newSenderPayoutMeter(fx.Spec.Senders)
+				hooks = meter.hooks()
+			}
 			setup.Chain.AddTracer(&chain.TestChainTracer{
-				Tracer: &tracers.Tracer{Hooks: &tracing.Hooks{}},
+				Tracer: &tracers.Tracer{Hooks: hooks},
 				CaptureTxEndSetAdditionalResults: func(result *chainTypes.MessageResults) {
+					if meter != nil {
+						result.AdditionalResults[senderPayoutKey] = meter.reading()
+					}
 					if cm := coverage.GetCoverageTracerResults(result); cm != nil {
 						result.AdditionalResults["seedbridge.coverage_branches"] = cm.BranchesHit()
 						if _, err := cumulativeCoverage.Update(cm); err != nil {
@@ -484,30 +705,20 @@ func runObserved(fx *fixture, opts runOptions) error {
 							return
 						}
 						result.AdditionalResults["seedbridge.cumulative_coverage_branches"] = cumulativeCoverage.BranchesHit()
-						digest, err := coverageDigest(cm, fx.Runtime, markers)
+						markerSet, markerHits, digest, err := fixtureCoverageSnapshot(cm, fx, markers)
 						if err != nil {
 							result.AdditionalResults["seedbridge.coverage_error"] = err.Error()
 							return
 						}
 						result.AdditionalResults["seedbridge.coverage_digest"] = digest
-						markerSet, markerHits, err := coverageMarkerSnapshot(cm, fx.Runtime, markers)
-						if err != nil {
-							result.AdditionalResults["seedbridge.coverage_error"] = err.Error()
-							return
-						}
 						result.AdditionalResults["seedbridge.coverage_markers"] = markerSet
 						result.AdditionalResults["seedbridge.coverage_marker_hits"] = markerHits
-						digest, err = coverageDigest(cumulativeCoverage, fx.Runtime, markers)
+						markerSet, markerHits, digest, err = fixtureCoverageSnapshot(cumulativeCoverage, fx, markers)
 						if err != nil {
 							result.AdditionalResults["seedbridge.coverage_error"] = err.Error()
 							return
 						}
 						result.AdditionalResults["seedbridge.cumulative_coverage_digest"] = digest
-						markerSet, markerHits, err = coverageMarkerSnapshot(cumulativeCoverage, fx.Runtime, markers)
-						if err != nil {
-							result.AdditionalResults["seedbridge.coverage_error"] = err.Error()
-							return
-						}
 						result.AdditionalResults["seedbridge.cumulative_coverage_markers"] = markerSet
 						result.AdditionalResults["seedbridge.cumulative_coverage_marker_hits"] = markerHits
 					}
@@ -529,7 +740,7 @@ func runObserved(fx *fixture, opts runOptions) error {
 			last.Complete = true
 			lastObservedOffset = time.Since(runStarted).Seconds()
 			var completedLineage *lineageRecord
-			if opts.Campaign && opts.RecordLineage {
+			if (opts.Campaign || opts.ExternalMutations) && opts.RecordLineage {
 				// Medusa may admit an intermediate prefix when it adds coverage.
 				// Retain every executed prefix identity so a later native parent
 				// selection can be resolved without guessing from a full sequence.
@@ -645,7 +856,15 @@ func runObserved(fx *fixture, opts runOptions) error {
 	})
 	f.Hooks.CallSequenceTestFuncs = append(f.Hooks.CallSequenceTestFuncs, func(worker *fuzzing.FuzzerWorker, seq calls.CallSequence) ([]fuzzing.ShrinkCallSequenceRequest, error) {
 		element := seq[len(seq)-1]
-		step, err := observeStep(fx, worker.Chain(), element, len(seq)-1, opts.Observe, cumulativeCoverage)
+		var previous []any
+		if len(current) > 0 {
+			previous = current[len(current)-1].Observe
+		}
+		var ledger map[string]string
+		if len(current) > 0 {
+			ledger = current[len(current)-1].Ledger
+		}
+		step, err := observeStep(fx, worker.Chain(), element, len(seq)-1, opts.Observe, cumulativeCoverage, previous, ledger)
 		if err != nil {
 			return nil, err
 		}
@@ -731,8 +950,7 @@ func runObserved(fx *fixture, opts runOptions) error {
 		}
 	}
 	report.CoverageBranches = cumulativeCoverage.BranchesHit()
-	report.CoverageDigest, _ = coverageDigest(cumulativeCoverage, fx.Runtime, markers)
-	report.CoverageMarkers, report.CoverageMarkerHits, _ = coverageMarkerSnapshot(cumulativeCoverage, fx.Runtime, markers)
+	report.CoverageMarkers, report.CoverageMarkerHits, report.CoverageDigest, _ = fixtureCoverageSnapshot(cumulativeCoverage, fx, markers)
 	report.TimedOut = timedOut.Load()
 	report.Status, report.Error = classifyRunOutcome(err, report.TimedOut)
 	if err != nil {
@@ -744,7 +962,7 @@ func runObserved(fx *fixture, opts runOptions) error {
 	} else {
 		report.StopReason = "cancelled"
 	}
-	if opts.Campaign && opts.RecordLineage && !opts.Compact {
+	if (opts.Campaign || opts.ExternalMutations) && opts.RecordLineage && !opts.Compact {
 		if writeErr := writeJSONLines(opts.LineageOutput, report.Lineage); writeErr != nil {
 			return writeErr
 		}
@@ -789,22 +1007,39 @@ func classifyRunOutcome(runErr error, timedOut bool) (string, string) {
 	return "complete", ""
 }
 
-func observeStep(fx *fixture, testChain *chain.TestChain, element *calls.CallSequenceElement, index int, enabled bool, cumulative *coverage.CoverageMaps) (stepRecord, error) {
+func observeStep(fx *fixture, testChain *chain.TestChain, element *calls.CallSequenceElement, index int, enabled bool, cumulative *coverage.CoverageMaps, previous []any, ledger map[string]string) (stepRecord, error) {
 	msg := element.Call
-	method, err := fx.ABI.MethodById(msg.Data)
-	if err != nil || !fx.Allowed[method.Sig] {
-		return stepRecord{}, fmt.Errorf("native generator called unsupported fixture method")
+	selectedABI := fx.ABI
+	if fx.HelperContract != "" && msg.To != nil && *msg.To == crypto.CreateAddress(deployer, 1) {
+		selectedABI = fx.HelperABI
 	}
-	decoded, err := method.Inputs.Unpack(msg.Data[4:])
+	method, err := selectedABI.MethodById(msg.Data)
+	signature := ""
+	arguments := []string{}
 	if err != nil {
-		return stepRecord{}, err
-	}
-	arguments := make([]string, len(decoded))
-	for i, value := range decoded {
-		arguments[i] = fmt.Sprint(value)
+		if !fx.External {
+			return stepRecord{}, fmt.Errorf("native generator calldata is not in fixture ABI: %w", err)
+		}
+		signature = fmt.Sprintf("unknown(0x%x)", msg.Data[:min(4, len(msg.Data))])
+	} else {
+		if !fx.Allowed[method.Sig] && !fx.External {
+			return stepRecord{}, fmt.Errorf("native generator called unsupported fixture method %s", method.Sig)
+		}
+		signature = method.Sig
+		decoded, decodeErr := method.Inputs.Unpack(msg.Data[4:])
+		if decodeErr != nil {
+			if !fx.External {
+				return stepRecord{}, decodeErr
+			}
+			signature = "malformed(" + method.Sig + ")"
+		} else {
+			for _, value := range decoded {
+				arguments = append(arguments, fmt.Sprint(value))
+			}
+		}
 	}
 	result := element.ChainReference.MessageResults()
-	step := stepRecord{Index: index, From: msg.From.Hex(), To: msg.To.Hex(), Nonce: msg.Nonce, Value: msg.Value.String(), Calldata: "0x" + hex.EncodeToString(msg.Data), Signature: method.Sig, Arguments: arguments, Status: "success", Success: !result.ExecutionResult.Failed(), BlockNumber: element.ChainReference.BlockNumber, BlockTimestamp: element.ChainReference.BlockTimestamp, GasUsed: result.Receipt.GasUsed, ReturnData: "0x" + hex.EncodeToString(result.ExecutionResult.ReturnData)}
+	step := stepRecord{Index: index, From: msg.From.Hex(), To: msg.To.Hex(), Nonce: msg.Nonce, Value: msg.Value.String(), Calldata: "0x" + hex.EncodeToString(msg.Data), Signature: signature, Arguments: arguments, Status: "success", Success: !result.ExecutionResult.Failed(), BlockNumber: element.ChainReference.BlockNumber, BlockTimestamp: element.ChainReference.BlockTimestamp, GasUsed: result.Receipt.GasUsed, ReturnData: "0x" + hex.EncodeToString(result.ExecutionResult.ReturnData)}
 	if !step.Success {
 		step.Status = "revert"
 	}
@@ -822,9 +1057,10 @@ func observeStep(fx *fixture, testChain *chain.TestChain, element *calls.CallSeq
 	if step.CoverageDigest == "" {
 		return step, fmt.Errorf("native transaction coverage was unavailable")
 	}
+	step.SenderPayoutWei, _ = result.AdditionalResults[senderPayoutKey].(string)
 	step.StateRootBeforeObserver = testChain.State().IntermediateRoot(false).Hex()
 	if enabled && fx.External {
-		if err := observeExternal(fx, testChain, &step); err != nil {
+		if err := observeExternal(fx, testChain, &step, previous, ledger); err != nil {
 			return step, err
 		}
 		return step, nil
@@ -876,6 +1112,18 @@ func observeStep(fx *fixture, testChain *chain.TestChain, element *calls.CallSeq
 			}
 			step.PropertyHolds = &propertyHolds
 		}
+		if len(fx.CallbackRuntime) > 0 {
+			depth, _, err := readView(testChain, fx, "maxDepth")
+			if err != nil || len(depth) != 1 {
+				return step, fmt.Errorf("reentry depth observer failed: %v", err)
+			}
+			callbacks, _, err := readView(testChain, fx, "callbackCount")
+			if err != nil || len(callbacks) != 1 {
+				return step, fmt.Errorf("reentry callback observer failed: %v", err)
+			}
+			step.ReentryMaxDepth = fmt.Sprint(depth[0])
+			step.ReentryCallbackCount = fmt.Sprint(callbacks[0])
+		}
 	}
 	step.StateRootAfterObserver = testChain.State().IntermediateRoot(false).Hex()
 	step.ObserverStateUnchanged = step.StateRootBeforeObserver == step.StateRootAfterObserver
@@ -892,13 +1140,17 @@ func independentSafetyProperty(propertyID string, observation []any) (bool, erro
 	values := make([]*big.Int, 3)
 	for i := 0; i < 3; i++ {
 		value, ok := new(big.Int).SetString(fmt.Sprint(observation[i]), 10)
-		if !ok || value.Sign() < 0 || value.Cmp(big.NewInt(100)) > 0 {
+		maximum := big.NewInt(100)
+		if propertyID == "reentry_conservation" && i == 1 {
+			maximum = big.NewInt(200)
+		}
+		if !ok || value.Sign() < 0 || value.Cmp(maximum) > 0 {
 			return false, fmt.Errorf("safety observation field %d exceeds its bound", i)
 		}
 		values[i] = value
 	}
 	switch propertyID {
-	case "allocation_conservation":
+	case "allocation_conservation", "reentry_conservation":
 		return values[0].Cmp(new(big.Int).Add(values[1], values[2])) == 0, nil
 	case "reservation_conservation":
 		sum := new(big.Int).Add(values[0], values[1])
@@ -915,7 +1167,11 @@ func independentSafetyProperty(propertyID string, observation []any) (bool, erro
 }
 
 func readView(testChain *chain.TestChain, fx *fixture, name string) ([]any, []byte, error) {
-	data, err := fx.ABI.Pack(name)
+	return readViewArgs(testChain, fx, name)
+}
+
+func readViewArgs(testChain *chain.TestChain, fx *fixture, name string, args ...any) ([]any, []byte, error) {
+	data, err := fx.ABI.Pack(name, args...)
 	if err != nil {
 		return nil, nil, err
 	}

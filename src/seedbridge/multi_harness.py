@@ -35,7 +35,7 @@ def _concrete_call(call: dict) -> str:
     return f'abi.encodeWithSelector(bytes4({call["selector"]}), uint256({call["argument"]}))'
 
 
-def _suffix_lines(calls: list[dict], *, symbolic: bool,
+def _suffix_lines(calls: list[dict], *, symbolic: bool, reentry: bool = False,
                   expect_violation: bool = True) -> str:
     lines = []
     for index, call in enumerate(calls):
@@ -58,6 +58,10 @@ def _suffix_lines(calls: list[dict], *, symbolic: bool,
                           "        (uint256 p, uint256 q, uint256 r, bool violation) = target.observe();",
                           "        bool holds = target.propertyHolds();",
                           f"        emit BridgeStep({index}, ok, p, q, r, violation, holds, block.number, block.timestamp);"])
+            if reentry:
+                lines.extend(["        assert(target.maxDepth() == 2);",
+                              "        assert(target.callbackCount() == 1);",
+                              f"        emit BridgeReentry({index}, target.maxDepth(), target.callbackCount());"])
             if expect_violation and index == len(calls) - 1:
                 lines.append("        assert(!holds && violation);")
             else:
@@ -86,6 +90,7 @@ def generate_suffix_harness(fixture_id: str, prefix: dict, plan: SuffixPlan,
     if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
         raise ValueError("suffix harness destination must be new or empty")
     concrete_calls = None if assignments is None else plan.concrete_calls(assignments)
+    reentry = fixture_id.startswith("reentry_")
     plan_calls = [call.to_dict() for call in plan.calls]
     expression = SOLIDITY_EXPRESSIONS[scenario.property_id]
     last = normalized["steps"][-1]
@@ -100,7 +105,7 @@ def generate_suffix_harness(fixture_id: str, prefix: dict, plan: SuffixPlan,
     function test_replay() external {{
         _prefixGuard();
         assert(target.propertyHolds() && _propertyConsistent());
-{_suffix_lines(concrete_calls, symbolic=False, expect_violation=expect_violation)}
+{_suffix_lines(concrete_calls, symbolic=False, reentry=reentry, expect_violation=expect_violation)}
     }}
 """
     source = f"""// SPDX-License-Identifier: MIT
@@ -118,6 +123,7 @@ contract BridgeHarnessTest {{
     {scenario.contract} private target;
     event BridgeStep(uint256 index, bool success, uint256 p, uint256 q, uint256 r,
                      bool violation, bool propertyHolds, uint256 blockNumber, uint256 timestamp);
+    {"event BridgeReentry(uint256 index, uint256 maxDepth, uint256 callbackCount);" if reentry else ""}
 
     function setUp() public {{
 {deploy_line}        target = new {scenario.contract}();
