@@ -211,7 +211,7 @@ Run a fresh real-tool acceptance, then inspect its report:
 ./seedbridge report runs/stage4-demo-review
 ```
 
-The [first-use demonstration](STAGE4_DEMO.md) gives the full setup, ground-truth, acceptance, and independent audit commands. The frozen formal protocol is `configs/stage4-safety-v2.json`: two versions, three arms, ten repeats per combination, one 32-second total budget, one worker, zero value, and one symbolic `uint256` final argument. Three arms within each version/repeat share a Medusa warmup corpus. The known ground-truth input is excluded from the formal corpus and concrete candidate dictionary. The superseded v1 attempt stopped after a charged evidence-decoding overrun and is retained separately.
+The frozen formal protocol is `configs/stage4-safety-v2.json`: two versions, three arms, ten repeats per combination, one 32-second total budget, one worker, zero value, and one symbolic `uint256` final argument. Three arms within each version/repeat share a Medusa warmup corpus. The known ground-truth input is excluded from the formal corpus and concrete candidate dictionary. The superseded v1 attempt stopped after a charged evidence-decoding overrun and is retained separately.
 
 ```sh
 ./seedbridge study-plan --config configs/stage4-safety-v2.json
@@ -222,7 +222,7 @@ The [first-use demonstration](STAGE4_DEMO.md) gives the full setup, ground-truth
 
 The safety report counts only concrete executions whose recorded arithmetic state violates the property. It distinguishes warmup, imported candidate, and native continuation findings; misses are censored at the actual search observation end. Halmos timeouts and tool or evidence errors are separate from valid negative outcomes. A repaired-version miss is finite testing evidence, not a global safety proof.
 
-The frozen v2 comparison completed 60/60 evaluation-valid slots and passed an independent raw-record audit. Each flawed-version arm confirmed violations in 10/10 slots, but all first findings occurred during the shared warmup; the symbolic arm also produced nine later, concretely confirmed violating candidates. Each repaired-version arm confirmed 0/10 violations in this finite run. The 30 repaired misses were censored at actual observation ends of 23.343–24.721 seconds. The v2 run had one excluded Medusa tool crash; its entire paired block was rerun with unchanged frozen inputs. See the [acceptance record](STAGE4_ACCEPTANCE.md) and [Stage 4 results](evidence/stage4/RESULTS.md) for the exact evidence and limitations.
+The frozen v2 comparison completed 60/60 evaluation-valid slots and passed an independent raw-record audit. Each flawed-version arm confirmed violations in 10/10 slots, but all first findings occurred during the shared warmup; the symbolic arm also produced nine later, concretely confirmed violating candidates. Each repaired-version arm confirmed 0/10 violations in this finite run. The 30 repaired misses were censored at actual observation ends of 23.343–24.721 seconds. The v2 run had one excluded Medusa tool crash; its entire paired block was rerun with unchanged frozen inputs. See the [Stage 4 results](evidence/stage4/RESULTS.md) for the exact evidence and limitations.
 
 ## Randomness and comparison boundaries
 
