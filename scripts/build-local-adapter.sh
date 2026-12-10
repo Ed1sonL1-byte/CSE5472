@@ -18,10 +18,7 @@ fi
 cp -R "$source_root" "$patched_root"
 chmod -R u+w "$patched_root"
 patch -s -p1 -d "$patched_root" < "$adapter_root/patches/medusa-v1.5.1-lineage.patch"
-cp "$adapter_root/.patched/medusa-v1.5.1/compilation/platforms/prebuilt.go" \
-   "$patched_root/compilation/platforms/prebuilt.go"
-cp "$adapter_root/.patched/medusa-v1.5.1/compilation/supported_platforms.go" \
-   "$patched_root/compilation/supported_platforms.go"
+patch -s -p1 -d "$patched_root" < "$adapter_root/patches/medusa-v1.5.1-prebuilt.patch"
 cp "$adapter_root/go.mod" "$modfile"
 cp "$adapter_root/go.sum" "$build_root/medusa.sum"
 python3 - "$modfile" "$patched_root" <<'PY'
