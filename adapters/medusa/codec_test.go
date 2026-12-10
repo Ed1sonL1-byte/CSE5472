@@ -3,13 +3,47 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/crytic/medusa-geth/accounts/abi"
 	"github.com/crytic/medusa/fuzzing/calls"
 )
+
+func TestStaticABIPrimitiveInput(t *testing.T) {
+	for _, item := range []struct {
+		kind string
+		good string
+		bad  []string
+	}{
+		{"bytes32", "0x" + strings.Repeat("00", 31) + "80", []string{"0x80", "0x" + strings.Repeat("zz", 32)}},
+		{"address", "0x" + strings.Repeat("00", 19) + "05", []string{"0x05", "0x" + strings.Repeat("zz", 20)}},
+		{"uint8", "255", []string{"256", "0255", "-1"}},
+		{"bool", "true", []string{"1", "TRUE"}},
+	} {
+		kind, err := abi.NewType(item.kind, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, err := parseStaticABIInput(kind, item.good)
+		if err != nil {
+			t.Fatalf("%s good input: %v", item.kind, err)
+		}
+		encoded, err := abi.Arguments{{Type: kind}}.Pack(value)
+		if err != nil || len(encoded) != 32 {
+			t.Fatalf("%s ABI pack: %v", item.kind, err)
+		}
+		for _, bad := range item.bad {
+			if _, err := parseStaticABIInput(kind, bad); err == nil {
+				t.Fatalf("%s accepted malformed %q", item.kind, bad)
+			}
+		}
+	}
+}
 
 func TestRunErrorTakesPrecedenceOverTimeout(t *testing.T) {
 	status, detail := classifyRunOutcome(errors.New("worker failed"), true)
@@ -44,6 +78,29 @@ func oneNativeCall(t *testing.T, fx *fixture) calls.CallSequence {
 	method := fx.ABI.Methods[name]
 	msg := calls.NewCallMessageWithAbiValueData(actor, &targetAddress, 0, big.NewInt(0), 12500000, big.NewInt(1), big.NewInt(0), big.NewInt(0), &calls.CallMessageDataAbiValues{Method: &method, InputValues: []any{}})
 	return calls.CallSequence{calls.NewCallSequenceElement(nil, msg, 0, 0)}
+}
+
+func TestExternalTwoUintSuffixRejectsMalformedArguments(t *testing.T) {
+	fx := testFixture(t, "sb_map_owner_alias")
+	method := fx.ABI.Methods["set"]
+	msg := calls.NewCallMessageWithAbiValueData(actor, &targetAddress, 0, big.NewInt(0), 4000000, big.NewInt(1), big.NewInt(0), big.NewInt(0), &calls.CallMessageDataAbiValues{Method: &method, InputValues: []any{big.NewInt(0), big.NewInt(1)}})
+	prefix := calls.CallSequence{calls.NewCallSequenceElement(nil, msg, 0, 0)}
+	entry := suffixCallRequest{Signature: method.Sig, Selector: "0x" + fmt.Sprintf("%x", method.ID), Arguments: []string{"42", "7"}, Actor: actor.Hex(), Target: targetAddress.Hex(), Value: "0", ActualBlock: "2", ActualTimestamp: "2"}
+	sequence, err := appendSuffixCalls(prefix, fx, suffixPlanRequest{Calls: []suffixCallRequest{entry}})
+	if err != nil || len(sequence) != 2 {
+		t.Fatalf("valid two-uint suffix rejected: %v", err)
+	}
+	decoded, err := method.Inputs.Unpack(sequence[1].Call.Data[4:])
+	if err != nil || decoded[0].(*big.Int).Cmp(big.NewInt(42)) != 0 || decoded[1].(*big.Int).Cmp(big.NewInt(7)) != 0 {
+		t.Fatalf("two-uint calldata mismatch: %v, %v", decoded, err)
+	}
+	for _, malformed := range [][]string{{"042", "7"}, {"42", ""}, {"42", "-1"}, {"42"}, {"42", new(big.Int).Lsh(big.NewInt(1), 256).String()}} {
+		bad := entry
+		bad.Arguments = malformed
+		if _, err := appendSuffixCalls(prefix, fx, suffixPlanRequest{Calls: []suffixCallRequest{bad}}); err == nil {
+			t.Fatalf("accepted malformed two-uint suffix %v", malformed)
+		}
+	}
 }
 
 func TestNativeCodecPreservesMaximumUint256(t *testing.T) {
@@ -187,6 +244,14 @@ func TestRejectMetadataMismatchAndUnsupportedContext(t *testing.T) {
 		"nonce":      func(seq calls.CallSequence) { seq[0].Call.Nonce = 4 },
 		"delay":      func(seq calls.CallSequence) { seq[0].BlockTimestampDelay = 1 },
 		"skipchecks": func(seq calls.CallSequence) { seq[0].Call.SkipNonceChecks = true },
+		"short selector": func(seq calls.CallSequence) {
+			seq[0].Call.DataAbiValues = nil
+			seq[0].Call.Data = []byte{0x01, 0x02, 0x03}
+		},
+		"unknown selector": func(seq calls.CallSequence) {
+			seq[0].Call.DataAbiValues = nil
+			seq[0].Call.Data = []byte{0xde, 0xad, 0xbe, 0xef}
+		},
 	}
 	for name, mutate := range tests {
 		t.Run(name, func(t *testing.T) {

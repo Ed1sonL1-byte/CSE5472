@@ -5,6 +5,7 @@ from .config import get_scenario
 
 SOLIDITY_EXPRESSIONS = {
     "allocation_conservation": "p == q + r",
+    "reentry_conservation": "p == q + r",
     "reservation_conservation": "p + q + r == 100",
     "approval_bound": "r <= q",
 }
@@ -44,7 +45,7 @@ def compute_property(property_id: str, values: list[int]) -> bool:
     if len(values) != 3:
         raise ValueError("a safety property requires three concrete integers")
     p, q, r = values
-    if property_id == "allocation_conservation":
+    if property_id in {"allocation_conservation", "reentry_conservation"}:
         return p == q + r
     if property_id == "reservation_conservation":
         return p + q + r == 100

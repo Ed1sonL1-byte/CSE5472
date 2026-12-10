@@ -75,6 +75,8 @@ def validate_native_suffix(fixture_id: str, observation: dict, native_summary: d
     for position, (actual, expected) in enumerate(zip(steps, prefix["steps"])):
         keys = ("from", "to", "value", "calldata", "status", "observe",
                 "invariant_holds", "property_holds", "actual_block", "actual_timestamp")
+        if fixture_id.startswith("reentry_"):
+            keys += ("reentry_max_depth", "reentry_callback_count")
         if any(str(actual.get(key)).lower() != str(expected.get(key)).lower()
                for key in keys):
             raise ValueError(f"native replay prefix step {position} differs")
@@ -96,6 +98,10 @@ def validate_native_suffix(fixture_id: str, observation: dict, native_summary: d
                 or step.get("observe") != foundry["observe"]
                 or step.get("property_holds") is not foundry["property_holds"]):
             raise ValueError(f"native suffix step {position} differs from plan or fresh Foundry replay")
+        if fixture_id.startswith("reentry_") and (
+                step.get("reentry_max_depth") != foundry.get("reentry_max_depth")
+                or step.get("reentry_callback_count") != foundry.get("reentry_callback_count")):
+            raise ValueError(f"native reentry depth or callback count differs at suffix step {position}")
     violations = [index for index, step in enumerate(suffix)
                   if not _observed_step(fixture_id, step)["property_holds"]]
     first = violations[0] if violations else None

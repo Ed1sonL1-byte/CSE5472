@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,23 +20,46 @@ var deployer = common.HexToAddress("0x30000")
 var targetAddress = crypto.CreateAddress(deployer, 0)
 
 type fixture struct {
-	ID               string
-	Contract         string
-	Suffix           string
-	Safety           bool
-	PropertyID       string
-	Root             string
-	Project          string
-	ArtifactPath     string
-	SourcePath       string
-	ABI              abi.ABI
-	ArtifactABI      json.RawMessage
-	Init             []byte
-	Runtime          []byte
-	Allowed          map[string]bool
-	External         bool
-	Getter           string
-	RevertedExpected string
+	ID                  string
+	Contract            string
+	Suffix              string
+	Safety              bool
+	PropertyID          string
+	Root                string
+	Project             string
+	ArtifactPath        string
+	SourcePath          string
+	ABI                 abi.ABI
+	ArtifactABI         json.RawMessage
+	Init                []byte
+	Runtime             []byte
+	CallbackRuntime     []byte
+	HelperSourcePath    string
+	HelperContract      string
+	HelperABI           abi.ABI
+	HelperABIJSON       json.RawMessage
+	HelperInit          []byte
+	HelperRuntime       []byte
+	ERC20SourcePath     string
+	ERC20Contract       string
+	ERC20ABI            abi.ABI
+	ERC20ABIJSON        json.RawMessage
+	ERC20Init           []byte
+	ERC20Runtime        []byte
+	ERC20Address        common.Address
+	ERC20TotalSupply    *big.Int
+	ERC20ApproveTarget  bool
+	Allowed             map[string]bool
+	External            bool
+	Getter              string
+	RevertedExpected    string
+	ConstructorArgs     map[string]any
+	ConstructorWei      *big.Int
+	Spec                *targetSpec
+	Build               specBuild
+	ForceSendInit       []byte
+	ForceSendABI        abi.ABI
+	ForceSendSourcePath string
 }
 
 func repositoryRoot() (string, error) {
@@ -103,6 +127,12 @@ func loadFixtureProject(id string, project string) (*fixture, error) {
 	case "request_repaired":
 		f.Contract, f.Suffix, f.Safety, f.PropertyID = "RequestRepaired", "confirm", true, "approval_bound"
 		f.Allowed["start()"], f.Allowed["request(uint256)"], f.Allowed["confirm(uint256)"] = true, true, true
+	case "reentry_flawed":
+		f.Contract, f.Suffix, f.Safety, f.PropertyID = "ReentryFlawed", "withdraw", true, "reentry_conservation"
+		f.Allowed["open()"], f.Allowed["withdraw(uint256)"] = true, true
+	case "reentry_repaired":
+		f.Contract, f.Suffix, f.Safety, f.PropertyID = "ReentryRepaired", "withdraw", true, "reentry_conservation"
+		f.Allowed["open()"], f.Allowed["withdraw(uint256)"] = true, true
 	default:
 		return nil, fmt.Errorf("unsupported fixture %q", id)
 	}
@@ -168,6 +198,29 @@ func loadFixtureProject(id string, project string) (*fixture, error) {
 	}
 	if len(f.Init) == 0 || len(f.Runtime) == 0 {
 		return nil, fmt.Errorf("fixture artifact has empty bytecode")
+	}
+	if id == "reentry_flawed" || id == "reentry_repaired" {
+		callback := "ReentryCallbackFlawed"
+		if id == "reentry_repaired" {
+			callback = "ReentryCallbackRepaired"
+		}
+		callbackPath := filepath.Join(f.Project, "out", f.Contract+".sol", callback+".json")
+		callbackData, readErr := os.ReadFile(callbackPath)
+		if readErr != nil {
+			return nil, fmt.Errorf("build the callback fixture with forge first: %w", readErr)
+		}
+		var callbackArtifact struct {
+			DeployedBytecode struct {
+				Object string `json:"object"`
+			} `json:"deployedBytecode"`
+		}
+		if err := json.Unmarshal(callbackData, &callbackArtifact); err != nil {
+			return nil, err
+		}
+		f.CallbackRuntime, err = hex.DecodeString(strings.TrimPrefix(callbackArtifact.DeployedBytecode.Object, "0x"))
+		if err != nil || len(f.CallbackRuntime) == 0 {
+			return nil, fmt.Errorf("callback runtime artifact is invalid: %v", err)
+		}
 	}
 	return f, nil
 }

@@ -9,9 +9,7 @@ if [ ! -x "$seedbridge_compiler" ] && [ -z "${SEEDBRIDGE_SOLC:-}" ]; then
 fi
 mkdir -p .bin
 ./scripts/prepare-medusa-lineage.sh
-cd adapters/medusa
-CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -o ../../.bin/medusa-adapter .
-cd "$seedbridge_root"
+./scripts/build-local-adapter.sh
 ./seedbridge doctor --output configs/toolchain.local.json
 PYTHONPATH=src uv run --frozen python - <<'PY'
 from seedbridge.config import ROOT, SCENARIOS

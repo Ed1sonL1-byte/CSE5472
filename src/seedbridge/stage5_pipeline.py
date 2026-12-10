@@ -9,7 +9,7 @@ from .build import assert_medusa_build, assert_same_target, build_manifest
 from .config import RunConfig, get_scenario
 from .doctor import inspect_toolchain
 from .halmos import run_halmos
-from .io import file_hash, read_json, write_json
+from .io import read_json, write_json
 from .medusa import build_fixture, codec, observe
 from .multi_harness import generate_suffix_harness
 from .process import EvidenceMismatchError, ToolExecutionError
@@ -24,6 +24,8 @@ def _compact_native(value: dict, observation: dict) -> dict:
         "states": [{"index": index, "status": step["status"],
                     "observe": step["observe"],
                     "property_holds": step["property_holds"],
+                    "reentry_max_depth": step.get("reentry_max_depth"),
+                    "reentry_callback_count": step.get("reentry_callback_count"),
                     "state_root_before_observer": step["state_root_before_observer"],
                     "state_root_after_observer": step["state_root_after_observer"]}
                    for index, step in enumerate(value["steps"])],
@@ -60,6 +62,9 @@ def run_stage5_mechanism(config: RunConfig, output: Path,
             raise ToolExecutionError("Stage 5 toolchain preflight failed", status="tool_error")
         report["toolchain"] = toolchain
         build_fixture(config.fixture_id, output / "build", config.process_timeout)
+        if scenario.stage5_repaired_fixture != config.fixture_id:
+            build_fixture(scenario.stage5_repaired_fixture, output / "repaired-build",
+                          config.process_timeout)
         baseline = build_manifest(scenario.root, scenario.contract, output / "build-manifest",
                                   config.process_timeout)
         warmup = observe(config.fixture_id, output / "warmup", seed=config.seed,
@@ -167,7 +172,7 @@ def run_stage5_mechanism(config: RunConfig, output: Path,
                     repaired_id = scenario.stage5_repaired_fixture
                     if repaired_id is None:
                         raise ValueError("Stage 5 case lacks a repair")
-                    repaired_scenario = get_scenario(repaired_id)
+                    get_scenario(repaired_id)
                     repaired_prefix = {key: value for key, value in prefix.items()
                                        if key != "stage5_prefix_id"}
                     repaired_plan = make_plan(repaired_id, repaired_prefix,

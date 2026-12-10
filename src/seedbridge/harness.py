@@ -92,11 +92,20 @@ def _normalize_prefix(fixture_id: str, prefix: dict, *, require_ready: bool = Tr
             raise ValueError("the prefix must not already reach the goal")
         if step.get("invariant_holds") is not True:
             raise ValueError("every prefix observation must satisfy the fixture invariant")
+        reentry_state = {}
+        if fixture_id.startswith("reentry_"):
+            depth = _uint(step.get("reentry_max_depth"), "reentry max depth")
+            callbacks = _uint(step.get("reentry_callback_count"), "reentry callback count")
+            if depth > 2 or callbacks > index + 1:
+                raise ValueError("reentry prefix counters exceed the executed call count")
+            reentry_state = {"reentry_max_depth": str(depth),
+                             "reentry_callback_count": str(callbacks)}
         normalized.append({"from": sender, "to": recipient, "calldata": calldata,
                            "value": "0", "actual_block": str(block),
                            "actual_timestamp": str(timestamp), "status": "success",
                            "observe": observation, "invariant_holds": True,
-                           **({"property_holds": True} if scenario.mode == "safety" else {})})
+                           **({"property_holds": True} if scenario.mode == "safety" else {}),
+                           **reentry_state})
     result = {"fixture_id": scenario.fixture_id, "steps": normalized}
     if require_ready and scenario.ready_last_signature is not None:
         selector = "0x" + keccak(scenario.ready_last_signature.encode())[:4].hex()
@@ -126,12 +135,18 @@ def _prefix_lines(steps: list[dict], assertions: bool, safety: bool = False) -> 
                       "            assert(target.invariantHolds());"]
             if safety:
                 lines.append("            assert(_propertyConsistent());")
+            if "reentry_max_depth" in step:
+                lines += [f'            assert(target.maxDepth() == {step["reentry_max_depth"]});',
+                          f'            assert(target.callbackCount() == {step["reentry_callback_count"]});']
         else:
             lines += [f'            require(ok, "PREFIX_CALL_{index}");',
                       f'            require({expression}, "PREFIX_STATE_{index}");',
                       f'            require(target.invariantHolds(), "PREFIX_INVARIANT_{index}");']
             if safety:
                 lines.append(f'            require(_propertyConsistent(), "PREFIX_PROPERTY_OBSERVER_{index}");')
+            if "reentry_max_depth" in step:
+                lines += [f'            require(target.maxDepth() == {step["reentry_max_depth"]}, "PREFIX_REENTRY_DEPTH_{index}");',
+                          f'            require(target.callbackCount() == {step["reentry_callback_count"]}, "PREFIX_CALLBACK_COUNT_{index}");']
         lines.append("        }")
     return "\n".join(lines)
 

@@ -72,7 +72,7 @@ def main() -> int:
     stage5_mechanism = commands.add_parser(
         "stage5-mechanism", help="Run a real bounded-suffix safety mechanism check")
     stage5_mechanism.add_argument("fixture", choices=[
-        "reservation_flawed", "request_flawed", "accounting_flawed"])
+        "reservation_flawed", "request_flawed", "accounting_flawed", "reentry_flawed"])
     stage5_mechanism.add_argument("--suffix-length", type=int, choices=(1, 2), default=2)
     stage5_mechanism.add_argument("--seed", type=int, default=1)
     stage5_mechanism.add_argument("--warmup-tests", type=int, default=100)

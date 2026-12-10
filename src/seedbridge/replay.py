@@ -10,14 +10,19 @@ from .safety import checked_state
 
 
 BRIDGE_STEP_EVENT = "BridgeStep(uint256,bool,uint256,uint256,uint256,bool,bool,uint256,uint256)"
+BRIDGE_REENTRY_EVENT = "BridgeReentry(uint256,uint256,uint256)"
 
 
 def _decode_bridge_steps(logs: object, fixture_id: str, expected_calls: list[dict]) -> list[dict]:
-    if not isinstance(logs, list) or len(logs) != len(expected_calls):
+    reentry = fixture_id.startswith("reentry_")
+    event_count = 2 if reentry else 1
+    if not isinstance(logs, list) or len(logs) != event_count * len(expected_calls):
         raise ValueError("Foundry replay has a missing or extra per-call event")
     topic = "0x" + keccak(BRIDGE_STEP_EVENT.encode()).hex()
+    reentry_topic = "0x" + keccak(BRIDGE_REENTRY_EVENT.encode()).hex()
     records = []
-    for position, (event, call) in enumerate(zip(logs, expected_calls)):
+    for position, call in enumerate(expected_calls):
+        event = logs[position * event_count]
         if (not isinstance(event, dict) or event.get("topics") != [topic]
                 or not isinstance(event.get("data"), str)
                 or not event["data"].startswith("0x")
@@ -37,14 +42,31 @@ def _decode_bridge_steps(logs: object, fixture_id: str, expected_calls: list[dic
         state = checked_state(fixture_id, [str(p), str(q), str(r), bool(violation)])
         if state is None or state["property_holds"] is not bool(property_holds):
             raise ValueError("Foundry property read differs from independent arithmetic")
-        records.append({"suffix_index": index, "success": bool(success),
+        record = {"suffix_index": index, "success": bool(success),
                         "signature": call["signature"], "selector": call["selector"],
                         "argument": call.get("argument"), "actor": call["actor"],
                         "value": call["value"], "actual_block": str(block),
                         "actual_timestamp": str(timestamp),
                         "observe": [str(p), str(q), str(r), bool(violation)],
                         "property_holds": bool(property_holds),
-                        "independent_state": state})
+                        "independent_state": state}
+        if reentry:
+            depth_event = logs[position * event_count + 1]
+            if (not isinstance(depth_event, dict)
+                    or depth_event.get("topics") != [reentry_topic]
+                    or not isinstance(depth_event.get("data"), str)
+                    or len(depth_event["data"]) != 2 + 3 * 64):
+                raise ValueError("Foundry reentry event is missing or malformed")
+            try:
+                depth_words = [int(depth_event["data"][2 + offset * 64:2 + (offset + 1) * 64], 16)
+                               for offset in range(3)]
+            except ValueError as error:
+                raise ValueError("Foundry reentry event is not hexadecimal") from error
+            if depth_words != [position, 2, 1]:
+                raise ValueError("Foundry reentry depth or callback count differs")
+            record["reentry_max_depth"] = str(depth_words[1])
+            record["reentry_callback_count"] = str(depth_words[2])
+        records.append(record)
     return records
 
 

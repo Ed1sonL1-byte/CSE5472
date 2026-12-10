@@ -23,17 +23,19 @@ func main() {
 
 func runCLI(args []string) error {
 	if len(args) == 0 {
-		return errors.New("expected version, run-observed, run-campaign, decode-corpus, roundtrip, encode-candidate, encode-suffix, encode-batch, replay-external, or fuzz-external")
+		return errors.New("expected version, v2-bounds, run-observed, run-campaign, decode-corpus, roundtrip, encode-candidate, encode-suffix, encode-batch, replay-external, or fuzz-external")
 	}
 	if args[0] == "version" {
 		return json.NewEncoder(os.Stdout).Encode(map[string]string{"adapter_version": adapterVersion, "medusa_version": medusaVersion})
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fixtureID := fs.String("fixture", "", "one of the four repository teaching fixtures")
+	specPath := fs.String("spec", "", "JSON target specification for a file-loaded external target")
 	projectDir := fs.String("project-dir", "", "optional isolated copy of the selected built-in fixture")
 	input := fs.String("input", "", "native sequence file")
 	output := fs.String("output", "", "new output JSON file")
 	argument := fs.String("argument", "", "decimal uint256 suffix argument")
+	abiType := fs.String("abi-type", "", "bounded v2 dynamic ABI type")
 	planPath := fs.String("plan", "", "JSON plan containing one or two concrete suffix calls")
 	prefixLength := fs.Int("prefix-length", 0, "optional positive prefix length for codec commands")
 	corpusDir := fs.String("corpus-dir", "", "local corpus directory")
@@ -45,6 +47,7 @@ func runCLI(args []string) error {
 	maxSteps := fs.Int("max-steps", 3, "new sequence length, 1 to 5")
 	timeout := fs.Duration("timeout", 30*time.Second, "fuzzing wall-clock limit after compilation")
 	observe := fs.Bool("observe", true, "read fixture state after every call")
+	nativeMutate := fs.Bool("native-mutate", false, "external continuation: permit Medusa corpus mutation")
 	recordLineage := fs.Bool("record-lineage", true, "record patched native parent selection lineage")
 	compact := fs.Bool("compact", false, "write one compact event per completed sequence")
 	flushDelay := fs.Duration("flush-delay", 0, "test-only delay after search stops and before evidence flush")
@@ -64,8 +67,25 @@ func runCLI(args []string) error {
 	if _, err := os.Stat(outputPath); err == nil {
 		return fmt.Errorf("output already exists: %s", outputPath)
 	}
+	if args[0] == "v2-bounds" {
+		lengths, err := boundedDynamicLengths(*abiType)
+		if err != nil {
+			return err
+		}
+		return writeJSON(outputPath, map[string]any{
+			"schema_version": 1, "abi_type": *abiType, "lengths": lengths,
+			"Lmax": v2MaxDynamicArrayLength, "Bmax": v2MaxBytesLength,
+		})
+	}
 	var fx *fixture
-	if (args[0] == "replay-external" || args[0] == "fuzz-external" || args[0] == "encode-suffix") && externalScenario(*fixtureID) {
+	if *specPath != "" {
+		switch args[0] {
+		case "replay-external", "fuzz-external", "encode-suffix", "roundtrip", "decode-corpus":
+		default:
+			return fmt.Errorf("--spec does not support %q", args[0])
+		}
+		fx, err = loadSpecFixture(*specPath)
+	} else if (args[0] == "replay-external" || args[0] == "fuzz-external" || args[0] == "encode-suffix" || args[0] == "roundtrip" || args[0] == "decode-corpus") && externalScenario(*fixtureID) {
 		fx, err = loadExternalFixture(*fixtureID)
 	} else {
 		fx, err = loadFixtureProject(*fixtureID, *projectDir)
@@ -170,14 +190,18 @@ func runCLI(args []string) error {
 		if !fx.External {
 			return errors.New("fuzz-external requires an external scenario")
 		}
-		if *corpusDir == "" || *tests < 1 || *tests > 100 || *maxSteps < 1 || *maxSteps > 3 || *timeout <= 0 || *timeout > 2*time.Minute {
-			return errors.New("fuzz-external requires --corpus-dir, 1..100 tests, 1..3 max-steps, and timeout in (0,2m]")
+		limit := 2000
+		if *compact && *nativeMutate && *eventOutput != "" && *completionOutput != "" {
+			limit = 100000
+		}
+		if *corpusDir == "" || *tests < 1 || *tests > limit || *maxSteps < 1 || *maxSteps > 5 || *timeout <= 0 || *timeout > 2*time.Minute || (*compact && limit != 100000) {
+			return errors.New("fuzz-external requires --corpus-dir, bounded tests, 1..5 max-steps, and timeout in (0,2m]; compact native mutation also requires --event-output and --completion-output")
 		}
 		corpusPath, err := filepath.Abs(*corpusDir)
 		if err != nil {
 			return err
 		}
-		return runObserved(fx, runOptions{Output: outputPath, CorpusDir: corpusPath, Seed: *seed, Tests: *tests, MaxSteps: *maxSteps, Timeout: *timeout, Observe: true, External: true})
+		return runObserved(fx, runOptions{Output: outputPath, CorpusDir: corpusPath, LineageOutput: *lineageOutput, EventOutput: *eventOutput, CompletionOutput: *completionOutput, Seed: *seed, Tests: *tests, MaxSteps: *maxSteps, Timeout: *timeout, Observe: *observe, External: true, ExternalMutations: *nativeMutate, RecordLineage: *nativeMutate && *recordLineage, Compact: *compact})
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}

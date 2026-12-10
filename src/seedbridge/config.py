@@ -116,6 +116,7 @@ class Scenario:
             },
             "goal_definition": ({
                 "allocation_conservation": "allocated != spent + remaining",
+                "reentry_conservation": "allocated != paid + remaining",
                 "reservation_conservation": "available + reserved + settled != 100",
                 "approval_bound": "approved > requested",
             }[self.property_id] if self.mode == "safety" else "observe[3] == true"),
@@ -222,6 +223,30 @@ SCENARIOS = {
         stage5_suffix_calls=("request(uint256)", "confirm(uint256)"),
         stage5_repaired_fixture="request_repaired",
         stage5_required_prefix_call="start()",
+    ),
+    "reentry_flawed": Scenario(
+        "reentry_flawed", "ReentryFlawed", "withdraw",
+        ("open()", "withdraw(uint256)"),
+        ready_values=(100,),
+        state_fields=("allocated", "paid", "remaining", "violation"),
+        state_bounds=((0, 100), (0, 200), (0, 100)),
+        mode="safety", property_id="reentry_conservation",
+        goal_id="reentry_conservation.violated",
+        stage5_suffix_calls=("withdraw(uint256)",),
+        stage5_repaired_fixture="reentry_repaired",
+        stage5_required_prefix_call="open()",
+    ),
+    "reentry_repaired": Scenario(
+        "reentry_repaired", "ReentryRepaired", "withdraw",
+        ("open()", "withdraw(uint256)"),
+        ready_values=(100,),
+        state_fields=("allocated", "paid", "remaining", "violation"),
+        state_bounds=((0, 100), (0, 200), (0, 100)),
+        mode="safety", property_id="reentry_conservation",
+        goal_id="reentry_conservation.violated",
+        stage5_suffix_calls=("withdraw(uint256)",),
+        stage5_repaired_fixture="reentry_repaired",
+        stage5_required_prefix_call="open()",
     ),
 }
 REACHABILITY_SCENARIOS = tuple(
